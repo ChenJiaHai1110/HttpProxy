@@ -42,6 +42,7 @@ typedef struct {
     long start_ms;
     long last_active_ms;  /* 最后活跃时间，用于超时检测 */
     char client_ip[24];   /* 客户端 IP，用于 IP 计数 */
+    char target_host[256]; /* 目标域名，用于超时统计 */
     int active;  /* 1=活跃, 0=已关闭 */
 } connection_pair_t;
 
@@ -52,6 +53,23 @@ typedef struct {
     long expire_ms;
 } ip_conn_t;
 
+/* 动态黑名单条目 */
+typedef struct {
+    char domain[256];           /* 域名 */
+    int timeout_count;           /* 滑动窗口内超时次数 */
+    long first_timeout_ms;       /* 首次超时时间（用于滑动窗口） */
+    long last_timeout_ms;        /* 最后超时时间 */
+    int blocked;                 /* 是否因超时被封禁 */
+    long block_expire_ms;        /* 超时封禁过期时间 */
+    int fail_count;              /* 连接失败总次数 */
+    int fail_count_per_sec;      /* 每秒失败计数 */
+    long last_fail_check_ms;     /* 最后失败计数重置时间 */
+    int fail_blocked;            /* 是否因连接失败被封禁 */
+    long fail_block_expire_ms;   /* 失败封禁过期时间 */
+} dynamic_block_t;
+
+#define MAX_DYNAMIC_BLOCK 256  /* 最大动态黑名单条目数 */
+
 /* 全局变量 */
 static int g_request_id = 0;
 static connection_pair_t g_connections[MAX_CONNECTIONS];
@@ -60,6 +78,11 @@ static FILE *g_log_fp = NULL;   /* 日志文件句柄，保持打开 */
 static int g_epoll_fd = -1;
 static int g_debug_mode = 0;  /* 0=关闭, 1=开启 */
 static ip_conn_t g_ip_conns[256];  /* IP 连接计数，最多 256 个不同 IP */
+static dynamic_block_t g_dynamic_blocks[MAX_DYNAMIC_BLOCK];  /* 动态黑名单 */
+static int g_timeout_window_ms = 5 * 60 * 1000;    /* 超时滑动窗口5分钟 */
+static int g_timeout_count_threshold = 10;         /* 5分钟内超10次封禁 */
+static int g_fail_threshold_per_sec = 10;           /* 每秒连接失败10次封禁 */
+static int g_block_duration_ms = 30 * 60 * 1000;   /* 封禁时长30分钟 */
 
 /* ==================== 日志函数 ==================== */
 static long get_timestamp_ms() {
@@ -206,6 +229,200 @@ static int is_domain_blocked_static(const char *host) {
     return 0;
 }
 
+/* ==================== 动态黑名单函数 ==================== */
+
+/* 初始化动态黑名单 */
+static void init_dynamic_blocks() {
+    memset(g_dynamic_blocks, 0, sizeof(g_dynamic_blocks));
+}
+
+/* 查找域名在黑名单中的索引 */
+static int find_dynamic_block(const char *domain) {
+    for (int i = 0; i < MAX_DYNAMIC_BLOCK; i++) {
+        if (g_dynamic_blocks[i].domain[0] != '\0' && 
+            strcmp(g_dynamic_blocks[i].domain, domain) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* 获取或创建域名黑名单条目 */
+static int get_or_create_dynamic_block(const char *domain) {
+    int idx = find_dynamic_block(domain);
+    if (idx >= 0) {
+        return idx;
+    }
+    
+    /* 找一个空位 */
+    for (int i = 0; i < MAX_DYNAMIC_BLOCK; i++) {
+        if (g_dynamic_blocks[i].domain[0] == '\0') {
+            strncpy(g_dynamic_blocks[i].domain, domain, sizeof(g_dynamic_blocks[i].domain) - 1);
+            g_dynamic_blocks[i].domain[sizeof(g_dynamic_blocks[i].domain) - 1] = '\0';
+            g_dynamic_blocks[i].timeout_count = 0;
+            g_dynamic_blocks[i].blocked = 0;
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* 检查域名是否被动态封禁 */
+static int is_domain_blocked_dynamic(const char *host) {
+    int idx = find_dynamic_block(host);
+    if (idx >= 0 && (g_dynamic_blocks[idx].blocked || g_dynamic_blocks[idx].fail_blocked)) {
+        return 1;
+    }
+    return 0;
+}
+
+/* 域名超时处理 */
+static void handle_domain_timeout(const char *domain) {
+    long now = get_timestamp_ms();
+    int idx = get_or_create_dynamic_block(domain);
+    if (idx < 0) return;
+    
+    /* 检查是否已过期，解封 */
+    if (g_dynamic_blocks[idx].blocked && now >= g_dynamic_blocks[idx].block_expire_ms) {
+        g_dynamic_blocks[idx].blocked = 0;
+        g_dynamic_blocks[idx].timeout_count = 0;
+        log_msg(0, 0, LOG_INFO, "[动态封禁] 域名 %s 超时封禁已过期", domain);
+    }
+    
+    if (g_dynamic_blocks[idx].blocked) {
+        return; /* 已被封禁，不计数 */
+    }
+    
+    /* 滑动窗口：超出5分钟的重置计数 */
+    if (g_dynamic_blocks[idx].first_timeout_ms > 0 && 
+        (now - g_dynamic_blocks[idx].first_timeout_ms) > g_timeout_window_ms) {
+        g_dynamic_blocks[idx].timeout_count = 0;
+        g_dynamic_blocks[idx].first_timeout_ms = now;
+    }
+    
+    /* 首次超时记录时间 */
+    if (g_dynamic_blocks[idx].first_timeout_ms == 0) {
+        g_dynamic_blocks[idx].first_timeout_ms = now;
+    }
+    
+    g_dynamic_blocks[idx].timeout_count++;
+    g_dynamic_blocks[idx].last_timeout_ms = now;
+    
+    /* 5分钟内超10次则封禁30分钟 */
+    if (g_dynamic_blocks[idx].timeout_count >= g_timeout_count_threshold && !g_dynamic_blocks[idx].blocked) {
+        g_dynamic_blocks[idx].blocked = 1;
+        g_dynamic_blocks[idx].block_expire_ms = now + g_block_duration_ms;
+        log_msg(0, 0, LOG_ERROR, "[动态封禁] 域名 %s 5分钟内超时%d次，封禁30分钟", 
+                domain, g_dynamic_blocks[idx].timeout_count);
+    }
+}
+
+/* 域名连接失败处理 - 每秒超过阈值则封禁 */
+static void handle_domain_fail(const char *domain) {
+    long now = get_timestamp_ms();
+    int idx = get_or_create_dynamic_block(domain);
+    if (idx < 0) return;
+    
+    /* 检查是否已过期，解封 */
+    if (g_dynamic_blocks[idx].fail_blocked && now >= g_dynamic_blocks[idx].fail_block_expire_ms) {
+        g_dynamic_blocks[idx].fail_blocked = 0;
+        g_dynamic_blocks[idx].fail_count = 0;
+        g_dynamic_blocks[idx].fail_count_per_sec = 0;
+        log_msg(0, 0, LOG_INFO, "[动态封禁] 域名 %s 连接失败封禁已过期", domain);
+    }
+    
+    if (g_dynamic_blocks[idx].fail_blocked) {
+        return; /* 已被封禁，不计数 */
+    }
+    
+    /* 每秒清零一次计数 */
+    if (now - g_dynamic_blocks[idx].last_fail_check_ms >= 1000) {
+        g_dynamic_blocks[idx].fail_count_per_sec = 0;
+        g_dynamic_blocks[idx].last_fail_check_ms = now;
+    }
+    
+    g_dynamic_blocks[idx].fail_count_per_sec++;
+    g_dynamic_blocks[idx].fail_count++;
+    g_dynamic_blocks[idx].last_fail_check_ms = now;
+    
+    /* 每秒失败次数超过阈值则封禁30分钟 */
+    if (g_dynamic_blocks[idx].fail_count_per_sec >= g_fail_threshold_per_sec && !g_dynamic_blocks[idx].fail_blocked) {
+        g_dynamic_blocks[idx].fail_blocked = 1;
+        g_dynamic_blocks[idx].fail_block_expire_ms = now + g_block_duration_ms;
+        log_msg(0, 0, LOG_ERROR, "[动态封禁] 域名 %s 连接失败每秒%d次，封禁30分钟", 
+                domain, g_dynamic_blocks[idx].fail_count_per_sec);
+    }
+}
+
+/* 清除域名计数（连接成功时调用） */
+static void clear_domain_timeout(const char *domain) {
+    int idx = find_dynamic_block(domain);
+    if (idx >= 0) {
+        g_dynamic_blocks[idx].timeout_count = 0;
+        g_dynamic_blocks[idx].first_timeout_ms = 0;
+        g_dynamic_blocks[idx].fail_count = 0;
+        g_dynamic_blocks[idx].fail_count_per_sec = 0;
+    }
+}
+
+/* 解除域名封禁 */
+static void unblock_domain(const char *domain) {
+    int idx = find_dynamic_block(domain);
+    if (idx >= 0) {
+        g_dynamic_blocks[idx].blocked = 0;
+        g_dynamic_blocks[idx].fail_blocked = 0;
+        g_dynamic_blocks[idx].block_expire_ms = 0;
+        g_dynamic_blocks[idx].fail_block_expire_ms = 0;
+        g_dynamic_blocks[idx].timeout_count = 0;
+        g_dynamic_blocks[idx].fail_count = 0;
+        g_dynamic_blocks[idx].first_timeout_ms = 0;
+        log_msg(0, 0, LOG_INFO, "[动态封禁] 域名 %s 已解除封禁", domain);
+    }
+}
+
+/* 显示动态黑名单状态 */
+static void show_dynamic_blocks() {
+    long now = get_timestamp_ms();
+    log_msg(0, 0, LOG_INFO, "=== 动态黑名单状态 ===");
+    for (int i = 0; i < MAX_DYNAMIC_BLOCK; i++) {
+        if (g_dynamic_blocks[i].domain[0] != '\0') {
+            char status[128] = "正常";
+            char remain[64] = "";
+            
+            if (g_dynamic_blocks[i].blocked) {
+                long remain_ms = g_dynamic_blocks[i].block_expire_ms - now;
+                if (remain_ms > 0) {
+                    snprintf(remain, sizeof(remain), " (超时剩余%ld秒)", remain_ms / 1000);
+                }
+            }
+            if (g_dynamic_blocks[i].fail_blocked) {
+                long remain_ms = g_dynamic_blocks[i].fail_block_expire_ms - now;
+                if (remain_ms > 0) {
+                    char fail_remain[64];
+                    snprintf(fail_remain, sizeof(fail_remain), " (失败剩余%ld秒)", remain_ms / 1000);
+                    strncat(remain, fail_remain, sizeof(remain) - strlen(remain) - 1);
+                }
+            }
+            
+            if (g_dynamic_blocks[i].blocked || g_dynamic_blocks[i].fail_blocked) {
+                if (g_dynamic_blocks[i].blocked && g_dynamic_blocks[i].fail_blocked) {
+                    snprintf(status, sizeof(status), "超时+失败均已封禁%s", remain);
+                } else if (g_dynamic_blocks[i].blocked) {
+                    snprintf(status, sizeof(status), "超时已封禁%s", remain);
+                } else {
+                    snprintf(status, sizeof(status), "失败已封禁%s", remain);
+                }
+            }
+            
+            log_msg(0, 0, LOG_INFO, "  %s: 超时=%d次, 失败=%d次, 状态=%s", 
+                    g_dynamic_blocks[i].domain, 
+                    g_dynamic_blocks[i].timeout_count,
+                    g_dynamic_blocks[i].fail_count,
+                    status);
+        }
+    }
+}
+
 /* 连接目标服务器 */
 static int connect_target(const char *host, int port) {
     struct addrinfo hints, *result;
@@ -264,7 +481,7 @@ static int connect_target(const char *host, int port) {
 }
 
 /* 添加连接到 epoll - 完整版本 */
-static int add_connection_to_epoll_full(int client_fd, int target_fd, int req_id, long start_ms, const char *client_ip) {
+static int add_connection_to_epoll_full(int client_fd, int target_fd, int req_id, long start_ms, const char *client_ip, const char *target_host) {
     /* 找一个空位 */
     int idx = -1;
     for (int i = 0; i < MAX_CONNECTIONS; i++) {
@@ -286,6 +503,9 @@ static int add_connection_to_epoll_full(int client_fd, int target_fd, int req_id
     g_connections[idx].last_active_ms = start_ms;
     if (client_ip) {
         strncpy(g_connections[idx].client_ip, client_ip, 23);
+    }
+    if (target_host) {
+        strncpy(g_connections[idx].target_host, target_host, sizeof(g_connections[idx].target_host) - 1);
     }
     g_connections[idx].active = 1;
     
@@ -364,10 +584,19 @@ static void handle_connect(int client_fd, const char *host, int port, const char
         return;
     }
     
+    /* 动态黑名单检查 */
+    if (is_domain_blocked_dynamic(host)) {
+        log_msg(req_id, start_ms, LOG_ERROR, "[过滤层] 动态封禁拒绝: %s", host);
+        send(client_fd, "HTTP/1.1 403 Forbidden\r\n\r\n", 25, 0);
+        close(client_fd);
+        return;
+    }
+    
     /* 连接目标服务器 */
     int target_fd = connect_target(host, port);
     
     if (target_fd < 0) {
+        handle_domain_fail(host);
         log_msg(req_id, start_ms, LOG_ERROR, "[CONNECT] 连接目标失败: %s:%d", host, port);
         send(client_fd, "HTTP/1.1 502 Bad Gateway\r\n\r\n", 28, 0);
         close(client_fd);
@@ -379,8 +608,11 @@ static void handle_connect(int client_fd, const char *host, int port, const char
     /* 发送 200 到客户端 */
     send(client_fd, "HTTP/1.1 200 Connection Established\r\n\r\n", 39, 0);
     
+    /* 连接成功，清除超时计数 */
+    clear_domain_timeout(host);
+    
     /* 添加到 epoll 管理 */
-    add_connection_to_epoll_full(client_fd, target_fd, req_id, start_ms, client_ip);
+    add_connection_to_epoll_full(client_fd, target_fd, req_id, start_ms, client_ip, host);
 }
 
 /* 处理 HTTP 请求 */
@@ -427,15 +659,27 @@ static void handle_http(int client_fd, const char *request, const char *client_i
         return;
     }
     
+    /* 动态黑名单检查 */
+    if (is_domain_blocked_dynamic(host)) {
+        log_msg(req_id, start_ms, LOG_ERROR, "[过滤层] 动态封禁拒绝: %s", host);
+        send(client_fd, "HTTP/1.1 403 Forbidden\r\n\r\n", 25, 0);
+        close(client_fd);
+        return;
+    }
+    
     /* 连接目标服务器 */
     int target_fd = connect_target(host, port);
     
     if (target_fd < 0) {
+        handle_domain_fail(host);
         log_msg(req_id, start_ms, LOG_ERROR, "[HTTP]   [连接] 失败");
         send(client_fd, "HTTP/1.1 502 Bad Gateway\r\n\r\n", 28, 0);
         close(client_fd);
         return;
     }
+    
+    /* 连接成功，清除超时计数 */
+    clear_domain_timeout(host);
     
     log_msg(req_id, start_ms, LOG_INFO, "[HTTP]   [连接] 成功");
     
@@ -443,7 +687,7 @@ static void handle_http(int client_fd, const char *request, const char *client_i
     send(target_fd, request, strlen(request), 0);
     
     /* 添加到 epoll 管理 */
-    add_connection_to_epoll_full(client_fd, target_fd, req_id, start_ms, client_ip);
+    add_connection_to_epoll_full(client_fd, target_fd, req_id, start_ms, client_ip, host);
 }
 
 /* 处理客户端数据 - ET模式需要循环读取 */
@@ -526,6 +770,9 @@ int main(int argc, char *argv[]) {
     
     /* 初始化 IP 连接计数 */
     memset(g_ip_conns, 0, sizeof(g_ip_conns));
+    
+    /* 初始化动态黑名单 */
+    init_dynamic_blocks();
     
     /* 如果日志文件存在，则备份 */
     if (access(LOG_FILE, F_OK) == 0) {
@@ -724,6 +971,10 @@ int main(int argc, char *argv[]) {
                 /* 超时检测 */
                 long now = get_timestamp_ms();
                 if (conn && conn->active && (now - conn->last_active_ms) > CONN_TIMEOUT_MS) {
+                    /* 记录域名超时次数 */
+                    if (conn->target_host[0] != '\0') {
+                        handle_domain_timeout(conn->target_host);
+                    }
                     log_msg(conn->req_id, conn->start_ms, LOG_INFO, "[超时] 连接 %d 秒无活动，关闭", CONN_TIMEOUT_MS / 1000);
                     remove_connection_from_epoll(conn_idx);
                     continue;
